@@ -566,8 +566,11 @@ function euphoriaEvents(queueLog) {
   return [...queueLog.matchAll(
     /<QueueEvent\b[^>]*>([\s\S]*?)<\/QueueEvent>/gi
   )]
-    .map(match => euphoriaTag(match[1], "Event").toUpperCase())
-    .filter(Boolean);
+    .map(match => ({
+      name: euphoriaTag(match[1], "Event").toUpperCase(),
+      dateTime: euphoriaTag(match[1], "DateTime")
+    }))
+    .filter(event => event.name);
 }
 
 async function euphoriaSnapshot(from, to) {
