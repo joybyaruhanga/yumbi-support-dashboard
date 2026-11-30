@@ -163,7 +163,7 @@
   <p class="note">
     Figures are refreshed by a scheduled GitHub Action and this page re-reads them every 5 minutes (or press Refresh). Custom dates can go back 90 days.
     Volume, rating and time figures total or average across the selected range.
-    Figures marked <b>now</b> &mdash; backlog counts and agents logged on &mdash; are the current position.
+    Figures marked <b>now</b> &mdash; backlog counts &mdash; are the current position.
     Only aggregate figures are published; no customer or agent personal details are imported.
     <span id="thNote"></span>
   </p>
@@ -242,7 +242,7 @@ function render(){
   const e=(data&&data.euphoria)||{}, c=(data&&data.chat)||{}, z=(data&&data.zoho)||{};
   const snap = '<span class="snap">now</span>';
 
-  const eState=connState(e,["received","answered","abandoned","agents"]);
+  const eState=connState(e,["received","answered","abandoned"]);
   const cState=connState(c,["received","bot","agent","bot_csat","agent_csat"]);
   const zStatuses=Array.isArray(z.statuses)?z.statuses:[];
   const zState=zStatuses.length?{cls:"live",txt:"Connected"}:{cls:"crit",txt:"Unavailable"};
@@ -255,7 +255,7 @@ function render(){
   +'<span class="conn"><span class="dot '+eState.cls+'"></span>'+eState.txt+'</span></div>'
   +'<div class="body"><div class="tiles">'
   + tile("Calls received",e.received) + tile("Calls answered",e.answered)
-  + tile("Calls abandoned",e.abandoned) + tile("Agents logged on",e.agents,"","",snap)
+  + tile("Calls abandoned",e.abandoned)
   +'</div><div class="rate">'
   + ((has(e.answered)&&has(e.received))?rateRow("Answer rate",ansP,sAnswer(ansP)):"")
   + ((has(e.abandoned)&&has(e.received))?rateRow("Abandon rate",abnP,sAbandon(abnP)):"")
