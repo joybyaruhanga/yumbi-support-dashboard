@@ -446,10 +446,12 @@ async function zohoSnapshot() {
   };
 }
 
+
 /* ---------- Euphoria ---------- */
 
 // Uses the confirmed GetRouteTagQueueCalls API action.
 // Call records are processed in memory only.
+// Only daily aggregate figures are saved to data.json.
 
 const EUPHORIA_URL = "https://api.euphoria.co.za/Euphoria.Api.aspx";
 const EUPHORIA_QUEUE = env("EUPHORIA_QUEUE_NAME", "Support");
@@ -466,7 +468,6 @@ function xmlEscape(value) {
 
 function xmlDecode(value) {
   return String(value)
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -523,7 +524,6 @@ async function euphoriaRequest(action, parameters = "") {
 }
 
 // Extract XML tag content correctly, including CDATA.
-// Important: decode CDATA BEFORE removing any remaining nested XML tags.
 function euphoriaTag(xml, tag) {
   const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -561,7 +561,7 @@ function euphoriaQueueLogs(xml) {
   )].map(match => match[1]);
 }
 
-// Read all QueueEvent names belonging to one QueueLog.
+// Read event names and timestamps from each QueueEvent.
 function euphoriaEvents(queueLog) {
   return [...queueLog.matchAll(
     /<QueueEvent\b[^>]*>([\s\S]*?)<\/QueueEvent>/gi
@@ -574,13 +574,13 @@ function euphoriaEvents(queueLog) {
 }
 
 async function euphoriaSnapshot(from, to) {
+  // Unique call IDs are stored in memory only.
   const calls = new Map();
 
   let startAt = 0;
   let totalRows = null;
   let pagesFetched = 0;
 
-  // Temporary diagnostics: aggregate counts only, no caller or agent details.
   const diagnostics = {
     records: 0,
     queueMatched: 0,
@@ -588,12 +588,14 @@ async function euphoriaSnapshot(from, to) {
     uniqueIdFound: 0,
     enteredQueue: 0,
     connected: 0,
-    abandoned: 0
+    abandoned: 0,
+    missingEntryTimestamp: 0
   };
 
   const queueNames = {};
   const directions = {};
 
+  // Retrieve all pages from Euphoria.
   while (true) {
     const parameters =
       "<queueName>" + xmlEscape(EUPHORIA_QUEUE) + "</queueName>" +
@@ -613,8 +615,14 @@ async function euphoriaSnapshot(from, to) {
 
     const records = euphoriaQueueLogs(xml);
 
-    if (records.length === 0 && totalRows !== null && startAt < totalRows) {
-      throw new SourceError("Euphoria: pagination returned no records");
+    if (
+      records.length === 0 &&
+      totalRows !== null &&
+      startAt < totalRows
+    ) {
+      throw new SourceError(
+        "Euphoria: pagination returned no records"
+      );
     }
 
     for (const record of records) {
@@ -624,15 +632,15 @@ async function euphoriaSnapshot(from, to) {
       const direction = euphoriaTag(record, "Direction").toLowerCase();
       const uniqueId = euphoriaTag(record, "uniqueid");
 
-      // Aggregate queue names and directions for diagnostics.
+      // Aggregate diagnostics only.
       const queueKey = queueName || "(not found)";
       const directionKey = direction || "(not found)";
 
       queueNames[queueKey] = (queueNames[queueKey] || 0) + 1;
       directions[directionKey] = (directions[directionKey] || 0) + 1;
 
-      // The API request uses "Support"; returned records identify the
-      // internal queue as "Support-Yumbi".
+      // The requested queue is Support.
+      // Euphoria returns its internal queue as Support-Yumbi.
       const correctQueue =
         queueName === EUPHORIA_QUEUE ||
         queueName.startsWith(EUPHORIA_QUEUE + "-");
@@ -648,13 +656,30 @@ async function euphoriaSnapshot(from, to) {
       const events = euphoriaEvents(record);
 
       if (!calls.has(uniqueId)) {
-        calls.set(uniqueId, new Set());
+        calls.set(uniqueId, {
+          events: new Set(),
+          enteredAt: null
+        });
       }
 
-      const savedEvents = calls.get(uniqueId);
+      const savedCall = calls.get(uniqueId);
 
       for (const event of events) {
-        savedEvents.add(event);
+        savedCall.events.add(event.name);
+
+        // Use the ENTERQUEUE timestamp to determine the call's date.
+        // Euphoria returns this timestamp in South African local time.
+        if (
+          event.name === "ENTERQUEUE" &&
+          /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(event.dateTime)
+        ) {
+          if (
+            !savedCall.enteredAt ||
+            event.dateTime < savedCall.enteredAt
+          ) {
+            savedCall.enteredAt = event.dateTime;
+          }
+        }
       }
     }
 
@@ -666,7 +691,10 @@ async function euphoriaSnapshot(from, to) {
     );
 
     // Stop when all reported records have been retrieved.
-    if (totalRows !== null && startAt + records.length >= totalRows) {
+    if (
+      totalRows !== null &&
+      startAt + records.length >= totalRows
+    ) {
       break;
     }
 
@@ -677,20 +705,74 @@ async function euphoriaSnapshot(from, to) {
 
     startAt += EUPHORIA_PAGE_SIZE;
 
-    // Safety limit to prevent an unexpected endless pagination loop.
     if (pagesFetched >= 1000) {
-      throw new SourceError("Euphoria: pagination safety limit reached");
+      throw new SourceError(
+        "Euphoria: pagination safety limit reached"
+      );
     }
   }
 
-  // Count calls by unique call ID and event type.
-  for (const events of calls.values()) {
-    if (events.has("ENTERQUEUE")) diagnostics.enteredQueue++;
-    if (events.has("CONNECT")) diagnostics.connected++;
-    if (events.has("ABANDON")) diagnostics.abandoned++;
+  // Create a daily aggregate for every date in the reporting period.
+  const daily = {};
+
+  for (let date = from; date <= to; date = addDays(date, 1)) {
+    daily[date] = {
+      received: 0,
+      answered: 0,
+      abandoned: 0
+    };
   }
 
-  // Safe diagnostic output: queue labels, directions and aggregate counts only.
+  // Assign each unique call to its ENTERQUEUE date.
+  for (const call of calls.values()) {
+    const events = call.events;
+
+    const entered = events.has("ENTERQUEUE");
+    const connected = events.has("CONNECT");
+    const gaveUp = events.has("ABANDON");
+
+    if (entered) diagnostics.enteredQueue++;
+    if (connected) diagnostics.connected++;
+    if (gaveUp) diagnostics.abandoned++;
+
+    if (!entered || !call.enteredAt) {
+      diagnostics.missingEntryTimestamp++;
+      continue;
+    }
+
+    const date = call.enteredAt.slice(0, 10);
+
+    if (!daily[date]) {
+      continue;
+    }
+
+    // Every call entering the queue counts as received.
+    daily[date].received++;
+
+    // CONNECT means the call was answered.
+    if (connected) {
+      daily[date].answered++;
+    }
+
+    // ABANDON counts only when the call was not answered.
+    if (gaveUp && !connected) {
+      daily[date].abandoned++;
+    }
+  }
+
+  // Calculate overall totals from the daily figures.
+  const totals = {
+    total: 0,
+    answered: 0,
+    abandoned: 0
+  };
+
+  for (const figures of Object.values(daily)) {
+    totals.total += figures.received;
+    totals.answered += figures.answered;
+    totals.abandoned += figures.abandoned;
+  }
+
   console.log(
     "Euphoria diagnostic counts:",
     JSON.stringify(diagnostics)
@@ -707,44 +789,15 @@ async function euphoriaSnapshot(from, to) {
   );
 
   console.log(
-    "Euphoria event counts:",
-    JSON.stringify({
-      uniqueCalls: calls.size,
-      enteredQueue: diagnostics.enteredQueue,
-      connected: diagnostics.connected,
-      abandoned: diagnostics.abandoned
-    })
-  );
-
-  let received = 0;
-  let answered = 0;
-  let abandoned = 0;
-
-  for (const events of calls.values()) {
-    const entered = events.has("ENTERQUEUE");
-    const connected = events.has("CONNECT");
-    const gaveUp = events.has("ABANDON");
-
-    if (entered) received++;
-    if (entered && connected) answered++;
-    if (entered && gaveUp && !connected) abandoned++;
-  }
-
-  console.log(
-    "Euphoria Support totals: " +
-    received + " received, " +
-    answered + " answered, " +
-    abandoned + " abandoned"
+    "Euphoria daily totals:",
+    JSON.stringify(totals)
   );
 
   return {
     queue: EUPHORIA_QUEUE,
     period: { from, to },
-    analytics: {
-      total: received,
-      answered: answered,
-      abandoned: abandoned
-    },
+    analytics: totals,
+    daily: daily,
     agents_logged_on: null
   };
 }
