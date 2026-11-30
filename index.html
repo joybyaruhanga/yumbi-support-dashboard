@@ -406,13 +406,28 @@ function summarise(r){
   return {
     euphoria:(function(){
       const eu=allData.euphoria||{};
-      const a=eu.analytics||{};
+      const daily=eu.daily||{};
+
+      let received=0;
+      let answered=0;
+      let abandoned=0;
+      let found=false;
+
+      Object.keys(daily).forEach(function(d){
+        if(d>=r.from && d<=r.to){
+          const v=daily[d]||{};
+          received += Number(v.received)||0;
+          answered += Number(v.answered)||0;
+          abandoned += Number(v.abandoned)||0;
+          found=true;
+        }
+      });
 
       return {
-        received:has(a.total)?Number(a.total):null,
-        answered:has(a.answered)?Number(a.answered):null,
-        abandoned:has(a.abandoned)?Number(a.abandoned):null,
-        agents:has(eu.agents_logged_on)?Number(eu.agents_logged_on):null
+        received:found?received:null,
+        answered:found?answered:null,
+        abandoned:found?abandoned:null,
+        agents:null
       };
     })(),
 
