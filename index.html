@@ -368,30 +368,74 @@ function setDateLimits(){
   });
 }
 
+
 /* add up the daily figures for the chosen dates */
 function summarise(r){
   const days=Object.keys(allData.daily||{}).filter(function(d){ return d>=r.from && d<=r.to; });
   const t={total:0,bot:0,agent:0,bot_good:0,bot_bad:0,agent_good:0,agent_bad:0,all_good:0,all_bad:0}, seen={};
+
   days.forEach(function(d){
     const c=(allData.daily[d]||{}).chat||{};
-    Object.keys(t).forEach(function(k){ if(has(c[k])){ t[k]+=c[k]; seen[k]=1; } });
+    Object.keys(t).forEach(function(k){
+      if(has(c[k])){
+        t[k]+=c[k];
+        seen[k]=1;
+      }
+    });
   });
+
   const val=k=> seen[k] ? t[k] : null;
-  const csat=(g,b)=> (seen[g]&&(t[g]+t[b])>0) ? Math.round(t[g]/(t[g]+t[b])*1000)/10 : null;
-  const errs=[].concat((allData.errors&&allData.errors.euphoria)||[], (allData.errors&&allData.errors.chat)||[], (allData.errors&&allData.errors.zoho)||[]);
+  const csat=(g,b)=> (seen[g]&&(t[g]+t[b])>0)
+    ? Math.round(t[g]/(t[g]+t[b])*1000)/10
+    : null;
+
+  const errs=[].concat(
+    (allData.errors&&allData.errors.euphoria)||[],
+    (allData.errors&&allData.errors.chat)||[],
+    (allData.errors&&allData.errors.zoho)||[]
+  );
+
   const h=allData.history||{};
-  if(h.from && r.from<h.from) errs.unshift("Chat figures only go back to "+prettyDate(h.from)+", so earlier dates are not included.");
+
+  if(h.from && r.from<h.from){
+    errs.unshift("Chat figures only go back to "+prettyDate(h.from)+", so earlier dates are not included.");
+  }
+
   if(allData._loadError) errs.unshift(allData._loadError);
+
   return {
-    euphoria:{received:null, answered:null, abandoned:null, agents:null},
-    chat:{received:val("total"), bot:val("bot"), agent:val("agent"), bot_csat:csat("bot_good","bot_bad"), agent_csat:csat("agent_good","agent_bad"), all_csat:csat("all_good","all_bad")},
+    euphoria:(function(){
+      const eu=allData.euphoria||{};
+      const a=eu.analytics||{};
+
+      return {
+        received:has(a.total)?Number(a.total):null,
+        answered:has(a.answered)?Number(a.answered):null,
+        abandoned:has(a.abandoned)?Number(a.abandoned):null,
+        agents:has(eu.agents_logged_on)?Number(eu.agents_logged_on):null
+      };
+    })(),
+
+    chat:{
+      received:val("total"),
+      bot:val("bot"),
+      agent:val("agent"),
+      bot_csat:csat("bot_good","bot_bad"),
+      agent_csat:csat("agent_good","agent_bad"),
+      all_csat:csat("all_good","all_bad")
+    },
+
     zoho:(function(){
       var zd=allData.zoho||{};
-      var m=(zd.metrics&&zd.metrics[r.key])||{};   // averages for the selected preset ("-" for custom)
-      return { statuses:Array.isArray(zd.statuses)?zd.statuses:[],
-               avg_first_response:has(m.first_response)?m.first_response:null,
-               avg_resolution:has(m.resolution)?m.resolution:null };
+      var m=(zd.metrics&&zd.metrics[r.key])||{};
+
+      return {
+        statuses:Array.isArray(zd.statuses)?zd.statuses:[],
+        avg_first_response:has(m.first_response)?m.first_response:null,
+        avg_resolution:has(m.resolution)?m.resolution:null
+      };
     })(),
+
     as_of:allData.generated_at||null,
     errors:errs
   };
