@@ -2,10 +2,12 @@
 // YUMBI Support Operations dashboard - data pull
 // Runs inside GitHub Actions on a schedule. Writes data.json for the page to read.
 //
-// PRIVACY RULE: this script only ever asks for COUNTS and AVERAGES.
-// It never requests ticket, chat or call lists, so no customer or agent
-// names, emails, phone numbers or message content are imported or saved.
-// Error messages are kept short and never include API responses or keys.
+// PRIVACY RULE:
+// LiveChat and Zoho retrieve aggregate figures.
+// Euphoria call records are processed in memory only.
+// No customer or agent names, emails, phone numbers, recordings or raw
+// call records are saved to data.json.
+// Error messages are kept short and never include API keys or raw responses.
 
 const fs = require("fs");
 
@@ -26,6 +28,7 @@ async function call(url, opts, source) {
 const num = v => (v === null || v === undefined || isNaN(Number(v))) ? null : Number(v);
 
 /* ---------- dates (South African time) ---------- */
+
 function todayInTZ() {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: TZ,
@@ -50,6 +53,7 @@ function toDDMMYYYY(ymd) {
 const HISTORY_DAYS = Math.max(1, Math.min(365, Number(env("HISTORY_DAYS", "90")) || 90));
 
 /* ---------- LiveChat (Reports API v3.6), one figure per day ---------- */
+
 // Bot vs agent is split by LiveChat TAG (tag names only, never agent names or
 // emails). Set the variable LIVECHAT_AGENT_TAGS to the tag(s) that mark chats a
 // person handled. Those count as "Handled by agent"; everything else as "Handled by bot".
@@ -412,12 +416,13 @@ async function zohoSnapshot() {
 
 /* ---------- Euphoria ---------- */
 
-// First integration attempt.
-// IMPORTANT: The action names are confirmed, but the exact XML parameter
-// names and response fields still need to be verified against Euphoria's API docs.
+// Uses the confirmed GetRouteTagQueueCalls API action.
+// Call records are processed in memory only. No caller IDs, recordings,
+// agent names or raw call records are saved to data.json.
 
 const EUPHORIA_URL = "https://api.euphoria.co.za/Euphoria.Api.aspx";
 const EUPHORIA_QUEUE = env("EUPHORIA_QUEUE_NAME", "Support");
+const EUPHORIA_PAGE_SIZE = 100;
 
 function xmlEscape(value) {
   return String(value)
@@ -430,11 +435,13 @@ function xmlEscape(value) {
 
 function xmlDecode(value) {
   return String(value)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replace(/&apos;/g, "'")
+    .trim();
 }
 
 async function euphoriaRequest(action, parameters = "") {
@@ -447,14 +454,14 @@ async function euphoriaRequest(action, parameters = "") {
 
   const body =
     '<?xml version="1.0" encoding="UTF-8"?>' +
-    "<Document>" +
+    "<XML>" +
       "<Tenant>" +
         "<Name>" + xmlEscape(tenant) + "</Name>" +
         "<Auth>" + xmlEscape(apiKey) + "</Auth>" +
       "</Tenant>" +
       "<ActionName>" + xmlEscape(action) + "</ActionName>" +
       parameters +
-    "</Document>";
+    "</XML>";
 
   let response;
 
@@ -471,101 +478,172 @@ async function euphoriaRequest(action, parameters = "") {
   }
 
   if (!response.ok) {
-    throw new SourceError("Euphoria " + action + ": responded " + response.status);
+    throw new SourceError("Euphoria: responded " + response.status);
   }
 
   const xml = await response.text();
 
-  // Do not log or save the raw XML response.
-  const errorMatch = xml.match(/<Error[^>]*>([\s\S]*?)<\/Error>/i);
-
-  if (errorMatch) {
-    const message = xmlDecode(errorMatch[1]).replace(/<[^>]+>/g, "").trim();
-
-    console.log(
-      "Euphoria " + action + " returned an API error: " +
-      message.slice(0, 150)
-    );
-
-    throw new SourceError("Euphoria " + action + ": API rejected the request");
+  // Never log the raw XML or API response.
+  if (/<Error\b/i.test(xml) || /Incorrect Input Parameters/i.test(xml)) {
+    throw new SourceError("Euphoria: API rejected the request");
   }
 
   return xml;
 }
 
-// Extract numeric aggregate values from simple XML fields.
-// Only recognised numeric totals are returned; names and other text are ignored.
+// Extract the content of an XML tag, including CDATA.
+function euphoriaTag(xml, tag) {
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-function euphoriaNumber(xml, possibleNames) {
-  for (const name of possibleNames) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-    const pattern = new RegExp(
+  const match = xml.match(
+    new RegExp(
       "<" + escaped + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + escaped + ">",
       "i"
-    );
+    )
+  );
 
-    const match = xml.match(pattern);
+  return match ? xmlDecode(match[1].replace(/<[^>]+>/g, "")) : "";
+}
 
-    if (match) {
-      const value = xmlDecode(match[1]).replace(/<[^>]+>/g, "").trim();
+// Read the number of records reported by the API.
+function euphoriaTotalRows(xml) {
+  let match = xml.match(/\bTotalRows\s*=\s*["'](\d+)["']/i);
 
-      if (value !== "" && !isNaN(Number(value))) {
-        return Number(value);
-      }
-    }
-  }
+  if (match) return Number(match[1]);
 
-  return null;
+  match = xml.match(/<TotalRows[^>]*>\s*(\d+)\s*<\/TotalRows>/i);
+
+  return match ? Number(match[1]) : null;
+}
+
+// Extract individual QueueLog records from the response.
+function euphoriaQueueLogs(xml) {
+  return [...xml.matchAll(
+    /<QueueLog\b[^>]*>([\s\S]*?)<\/QueueLog>/gi
+  )].map(match => match[1]);
+}
+
+// Read all QueueEvent names belonging to one QueueLog.
+function euphoriaEvents(queueLog) {
+  return [...queueLog.matchAll(
+    /<QueueEvent\b[^>]*>([\s\S]*?)<\/QueueEvent>/gi
+  )].map(match => euphoriaTag(match[1], "Event").toUpperCase())
+    .filter(Boolean);
 }
 
 async function euphoriaSnapshot(from, to) {
-  // These parameter names are an initial assumption and must be tested.
-  const queueParameter =
-    "<QueueName>" + xmlEscape(EUPHORIA_QUEUE) + "</QueueName>";
+  const calls = new Map();
 
-  const analyticsParameters =
-    queueParameter +
-    "<StartDate>" + xmlEscape(from) + "</StartDate>" +
-    "<EndDate>" + xmlEscape(to) + "</EndDate>";
+  let startAt = 0;
+  let totalRows = null;
+  let pagesFetched = 0;
 
-  const analyticsXml = await euphoriaRequest(
-    "GetQueueAnalytics",
-    analyticsParameters
+  while (true) {
+    const parameters =
+      "<queueName>" + xmlEscape(EUPHORIA_QUEUE) + "</queueName>" +
+      "<pageSize>" + EUPHORIA_PAGE_SIZE + "</pageSize>" +
+      "<startAt>" + startAt + "</startAt>" +
+      "<startDate>" + xmlEscape(from) + "</startDate>" +
+      "<endDate>" + xmlEscape(to) + "</endDate>";
+
+    const xml = await euphoriaRequest(
+      "GetRouteTagQueueCalls",
+      parameters
+    );
+
+    if (totalRows === null) {
+      totalRows = euphoriaTotalRows(xml);
+    }
+
+    const records = euphoriaQueueLogs(xml);
+
+    if (records.length === 0 && totalRows !== null && startAt < totalRows) {
+      throw new SourceError("Euphoria: pagination returned no records");
+    }
+
+    for (const record of records) {
+      const queueName = euphoriaTag(record, "QueueName");
+      const direction = euphoriaTag(record, "Direction").toLowerCase();
+      const uniqueId = euphoriaTag(record, "uniqueid");
+
+      // The API request uses "Support"; returned records identify the
+      // internal queue as "Support-Yumbi".
+      const correctQueue =
+        queueName === EUPHORIA_QUEUE ||
+        queueName.startsWith(EUPHORIA_QUEUE + "-");
+
+      if (!correctQueue || direction !== "inbound" || !uniqueId) {
+        continue;
+      }
+
+      const events = euphoriaEvents(record);
+
+      if (!calls.has(uniqueId)) {
+        calls.set(uniqueId, new Set());
+      }
+
+      const savedEvents = calls.get(uniqueId);
+
+      for (const event of events) {
+        savedEvents.add(event);
+      }
+    }
+
+    pagesFetched++;
+
+    console.log(
+      "Euphoria: processed page " + pagesFetched +
+      " (" + records.length + " records)"
+    );
+
+    // Stop when all reported records have been retrieved.
+    if (totalRows !== null && startAt + records.length >= totalRows) {
+      break;
+    }
+
+    // If TotalRows is absent, a short page indicates the final page.
+    if (records.length < EUPHORIA_PAGE_SIZE) {
+      break;
+    }
+
+    startAt += EUPHORIA_PAGE_SIZE;
+
+    // Safety limit to prevent an unexpected endless pagination loop.
+    if (pagesFetched >= 1000) {
+      throw new SourceError("Euphoria: pagination safety limit reached");
+    }
+  }
+
+  let received = 0;
+  let answered = 0;
+  let abandoned = 0;
+
+  for (const events of calls.values()) {
+    const entered = events.has("ENTERQUEUE");
+    const connected = events.has("CONNECT");
+    const gaveUp = events.has("ABANDON");
+
+    if (entered) received++;
+    if (entered && connected) answered++;
+    if (entered && gaveUp && !connected) abandoned++;
+  }
+
+  console.log(
+    "Euphoria Support totals: " +
+    received + " received, " +
+    answered + " answered, " +
+    abandoned + " abandoned"
   );
-
-  const realtimeXml = await euphoriaRequest(
-    "GetRealtimeQueueSummaries",
-    queueParameter
-  );
-
-  const analytics = {
-    total: euphoriaNumber(analyticsXml, [
-      "TotalCalls", "TotalCallCount", "CallsOffered", "Total"
-    ]),
-    answered: euphoriaNumber(analyticsXml, [
-      "AnsweredCalls", "AnsweredCallCount", "CallsAnswered", "Answered"
-    ]),
-    abandoned: euphoriaNumber(analyticsXml, [
-      "AbandonedCalls", "AbandonedCallCount", "CallsAbandoned", "Abandoned"
-    ])
-  };
-
-  const agentsLoggedOn = euphoriaNumber(realtimeXml, [
-    "AgentsLoggedOn",
-    "AgentsLoggedIn",
-    "LoggedOnAgents",
-    "LoggedInAgents",
-    "AgentCount"
-  ]);
-
-  console.log("Euphoria Support queue: aggregate request completed");
 
   return {
     queue: EUPHORIA_QUEUE,
     period: { from, to },
-    analytics,
-    agents_logged_on: agentsLoggedOn
+    analytics: {
+      total: received,
+      answered: answered,
+      abandoned: abandoned
+    },
+    agents_logged_on: null
   };
 }
 
