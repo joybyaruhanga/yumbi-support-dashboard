@@ -19,13 +19,17 @@ class SourceError extends Error {}
 
 async function call(url, opts, source) {
   let res;
-  try { res = await fetch(url, opts); }
-  catch (e) { throw new SourceError(source + ": could not connect"); }
+  try {
+    res = await fetch(url, opts);
+  } catch (e) {
+    throw new SourceError(source + ": could not connect");
+  }
   if (!res.ok) throw new SourceError(source + ": responded " + res.status);
   return res.json();
 }
 
-const num = v => (v === null || v === undefined || isNaN(Number(v))) ? null : Number(v);
+const num = v =>
+  (v === null || v === undefined || isNaN(Number(v))) ? null : Number(v);
 
 /* ---------- dates (South African time) ---------- */
 
@@ -50,19 +54,24 @@ function toDDMMYYYY(ymd) {
   return p[2] + "-" + p[1] + "-" + p[0];
 }
 
-const HISTORY_DAYS = Math.max(1, Math.min(365, Number(env("HISTORY_DAYS", "90")) || 90));
+const HISTORY_DAYS = Math.max(
+  1,
+  Math.min(365, Number(env("HISTORY_DAYS", "90")) || 90)
+);
 
 /* ---------- LiveChat (Reports API v3.6), one figure per day ---------- */
 
 // Bot vs agent is split by LiveChat TAG (tag names only, never agent names or
-// emails). Set the variable LIVECHAT_AGENT_TAGS to the tag(s) that mark chats a
-// person handled. Those count as "Handled by agent"; everything else as "Handled by bot".
-// Returns { "YYYY-MM-DD": { total, bot, agent, bot_good, bot_bad, agent_good, agent_bad } }
+// emails). Set LIVECHAT_AGENT_TAGS to the tag(s) that mark chats a person handled.
+// Returns daily aggregate figures.
 
 async function liveChatDaily(from, to, errors) {
-  const acc = env("LIVECHAT_ACCOUNT_ID"), tok = env("LIVECHAT_TOKEN");
+  const acc = env("LIVECHAT_ACCOUNT_ID");
+  const tok = env("LIVECHAT_TOKEN");
 
-  if (!acc || !tok) throw new SourceError("LiveChat: keys not set up yet");
+  if (!acc || !tok) {
+    throw new SourceError("LiveChat: keys not set up yet");
+  }
 
   const auth = "Basic " + Buffer.from(acc + ":" + tok).toString("base64");
   const headers = {
@@ -70,7 +79,7 @@ async function liveChatDaily(from, to, errors) {
     "Content-Type": "application/json"
   };
 
-  // 30-day blocks, one report at a time, so a single failure only blanks its own figure
+  // 30-day blocks, one report at a time.
   const chunks = [];
 
   for (let start = from; start <= to; start = addDays(start, 30)) {
@@ -87,18 +96,21 @@ async function liveChatDaily(from, to, errors) {
       let res;
 
       try {
-        res = await fetch("https://api.livechatinc.com/v3.6/reports/chats/" + action, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            distribution: "day",
-            timezone: TZ,
-            filters: Object.assign({
-              from: s0 + "T00:00:00" + TZ_OFFSET,
-              to: e0 + "T23:59:59" + TZ_OFFSET
-            }, extra || {})
-          })
-        });
+        res = await fetch(
+          "https://api.livechatinc.com/v3.6/reports/chats/" + action,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              distribution: "day",
+              timezone: TZ,
+              filters: Object.assign({
+                from: s0 + "T00:00:00" + TZ_OFFSET,
+                to: e0 + "T23:59:59" + TZ_OFFSET
+              }, extra || {})
+            })
+          }
+        );
       } catch (e) {
         errors.push("LiveChat " + label + ": could not connect");
         return null;
@@ -112,7 +124,10 @@ async function liveChatDaily(from, to, errors) {
           why = [er.type, er.message].filter(Boolean).join(" - ").slice(0, 160);
         } catch (e) {}
 
-        errors.push("LiveChat " + label + ": responded " + res.status + (why ? " (" + why + ")" : ""));
+        errors.push(
+          "LiveChat " + label + ": responded " + res.status +
+          (why ? " (" + why + ")" : "")
+        );
         return null;
       }
 
@@ -123,8 +138,7 @@ async function liveChatDaily(from, to, errors) {
     return merged;
   }
 
-  // Helper for setup: print every LiveChat group with its chat count (last 30 days)
-  // to the GitHub Actions log, so you can see which group your agents work in.
+  // Print LiveChat group names and aggregate chat counts for setup.
   try {
     const recent = addDays(to, -29);
     const perDay = await report("groups", null, "group list", recent) || {};
@@ -141,43 +155,56 @@ async function liveChatDaily(from, to, errors) {
     let names = {};
 
     try {
-      const res = await fetch("https://api.livechatinc.com/v3.6/configuration/action/list_groups", {
-        method: "POST",
-        headers,
-        body: "{}"
-      });
+      const res = await fetch(
+        "https://api.livechatinc.com/v3.6/configuration/action/list_groups",
+        {
+          method: "POST",
+          headers,
+          body: "{}"
+        }
+      );
 
       if (res.ok) {
-        for (const g of (await res.json()) || []) names[g.id] = g.name;
+        for (const g of (await res.json()) || []) {
+          names[g.id] = g.name;
+        }
       }
     } catch (e) {}
 
     console.log("LiveChat groups, chats in the last 30 days:");
 
     for (const [id, n] of Object.entries(counts).sort((x, y) => y[1] - x[1])) {
-      console.log("  Group " + id + (names[id] ? " (" + names[id] + ")" : "") + ": " + n + " chats");
+      console.log(
+        "  Group " + id +
+        (names[id] ? " (" + names[id] + ")" : "") +
+        ": " + n + " chats"
+      );
     }
   } catch (e) {}
 
-  // Same helper for tags: tag names and chat counts only (last 30 days)
+  // Print LiveChat tag names and aggregate chat counts.
   try {
-    const res = await fetch("https://api.livechatinc.com/v3.6/reports/tags/chat_usage", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        timezone: TZ,
-        filters: {
-          from: addDays(to, -29) + "T00:00:00" + TZ_OFFSET,
-          to: to + "T23:59:59" + TZ_OFFSET
-        }
-      })
-    });
+    const res = await fetch(
+      "https://api.livechatinc.com/v3.6/reports/tags/chat_usage",
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          timezone: TZ,
+          filters: {
+            from: addDays(to, -29) + "T00:00:00" + TZ_OFFSET,
+            to: to + "T23:59:59" + TZ_OFFSET
+          }
+        })
+      }
+    );
 
     if (res.ok) {
       const j = await res.json();
       console.log("LiveChat tags, chats in the last 30 days:");
 
-      const list = Object.entries((j && j.records) || {}).sort((x, y) => y[1] - x[1]);
+      const list = Object.entries((j && j.records) || {})
+        .sort((x, y) => y[1] - x[1]);
 
       if (!list.length) console.log("  (no tagged chats)");
 
@@ -199,27 +226,37 @@ async function liveChatDaily(from, to, errors) {
     .map(x => x.trim())
     .filter(Boolean);
 
-  // A chat counts as "handled by agent" if it carries one of the agent tags
-  // (or, as a fallback, sits in one of the agent groups)
-  const agentFilter = agentTags.length ? { tags: { values: agentTags } }
-                    : groupIds.length ? { groups: { values: groupIds } }
-                    : null;
+  const agentFilter = agentTags.length
+    ? { tags: { values: agentTags } }
+    : groupIds.length
+      ? { groups: { values: groupIds } }
+      : null;
 
   if (!agentFilter) {
-    errors.push("LiveChat: bot and agent figures need the LIVECHAT_AGENT_TAGS setting (see the tag list in the GitHub Actions log)");
+    errors.push(
+      "LiveChat: bot and agent figures need the LIVECHAT_AGENT_TAGS setting"
+    );
   }
 
   const all = await report("total_chats", null, "total chats");
   const allRatings = await report("ratings", null, "ratings");
-  const agentChats = agentFilter ? await report("total_chats", agentFilter, "agent chats") : null;
-  const agentRatings = agentFilter ? await report("ratings", agentFilter, "agent ratings") : null;
+  const agentChats = agentFilter
+    ? await report("total_chats", agentFilter, "agent chats")
+    : null;
+  const agentRatings = agentFilter
+    ? await report("ratings", agentFilter, "agent ratings")
+    : null;
 
   if (!all && !allRatings) {
     throw new SourceError(errors.pop() || "LiveChat: no data returned");
   }
 
-  const day = (rec, d, key) => rec ? (Number(rec[d] && rec[d][key]) || 0) : null;
-  const minus = (x, y) => (x === null || y === null) ? null : Math.max(0, x - y);
+  const day = (rec, d, key) =>
+    rec ? (Number(rec[d] && rec[d][key]) || 0) : null;
+
+  const minus = (x, y) =>
+    (x === null || y === null) ? null : Math.max(0, x - y);
+
   const out = {};
 
   for (let d = from; d <= to; d = addDays(d, 1)) {
@@ -245,20 +282,13 @@ async function liveChatDaily(from, to, errors) {
 
 /* ---------- Zoho Desk (current backlog snapshot) ---------- */
 
-// The ticket statuses to show on the board, in order, each as its own count.
-// "Closed" is intentionally left out. To add, remove or reorder statuses later,
-// edit this default OR set a ZOHO_STATUSES repository variable (comma-separated,
-// using the exact Zoho status names).
-
-const DEFAULT_ZOHO_STATUSES = "Open,Waiting on Customer,Waiting on Brand,Waiting on Third Party,Waiting on Platform Support,Waiting on Config,Waiting on Finance,Queued Queries,Escalated";
+const DEFAULT_ZOHO_STATUSES =
+  "Open,Waiting on Customer,Waiting on Brand,Waiting on Third Party,Waiting on Platform Support,Waiting on Config,Waiting on Finance,Queued Queries,Escalated";
 
 const ZOHO_STATUSES = (env("ZOHO_STATUSES", DEFAULT_ZOHO_STATUSES) || "")
   .split(",")
   .map(s => s.trim())
   .filter(Boolean);
-
-// Turn a Zoho duration into hours. Zoho returns these either as a number of
-// seconds or as a "HH:MM hrs" string, depending on the endpoint - handle both.
 
 function durationToHours(v) {
   if (v === null || v === undefined) return null;
@@ -269,19 +299,13 @@ function durationToHours(v) {
 
   if (typeof v === "string") {
     const m = v.match(/(\d+)\s*:\s*(\d+)/);
-    if (m) return Math.round((Number(m[1]) + Number(m[2]) / 60) * 10) / 10;
+    if (m) {
+      return Math.round((Number(m[1]) + Number(m[2]) / 60) * 10) / 10;
+    }
   }
 
   return null;
 }
-
-// Zoho already gives the overall average in the response's top-level total field,
-// as a "HH:MM hrs" string, so we read that directly. Two bases are available:
-//   system = full clock time from creation to response/resolution (matches Zoho's
-//            standard Agent Performance report) -- the default
-//   agent  = time within business hours only (excludes nights, weekends, and time
-//            spent waiting on the customer)
-// Switch by setting a ZOHO_TIME_BASIS repository variable to "agent".
 
 async function zohoAvgTime(dc, authHeaders, path, label) {
   try {
@@ -300,7 +324,10 @@ async function zohoAvgTime(dc, authHeaders, path, label) {
 
     return durationToHours(raw);
   } catch (e) {
-    console.log("Zoho " + label + ": " + (e instanceof SourceError ? e.message : "could not fetch"));
+    console.log(
+      "Zoho " + label + ": " +
+      (e instanceof SourceError ? e.message : "could not fetch")
+    );
     return null;
   }
 }
@@ -318,18 +345,21 @@ async function zohoSnapshot() {
   const dc = env("ZOHO_DC", "com");
 
   const login = await call(
-    "https://accounts.zoho." + dc + "/oauth/v2/token?" + new URLSearchParams({
-      refresh_token: refresh,
-      client_id: id,
-      client_secret: secret,
-      grant_type: "refresh_token"
-    }),
+    "https://accounts.zoho." + dc + "/oauth/v2/token?" +
+      new URLSearchParams({
+        refresh_token: refresh,
+        client_id: id,
+        client_secret: secret,
+        grant_type: "refresh_token"
+      }),
     { method: "POST" },
     "Zoho login"
   );
 
   if (!login.access_token) {
-    throw new SourceError("Zoho login: no access granted - check the refresh token and ZOHO_DC");
+    throw new SourceError(
+      "Zoho login: no access granted - check the refresh token and ZOHO_DC"
+    );
   }
 
   const authHeaders = {
@@ -337,8 +367,7 @@ async function zohoSnapshot() {
     orgId: org
   };
 
-  // Count of tickets grouped by status (a single COUNT call - never a ticket list).
-  // Scoped to the Customer Support department.
+  // Count tickets grouped by status, scoped to Customer Support.
   const deptId = env("ZOHO_DEPARTMENT_ID", "846539000000979939");
   const params = new URLSearchParams({ field: "status" });
 
@@ -354,7 +383,9 @@ async function zohoSnapshot() {
 
   const countOf = (field, name) => {
     const list = Array.isArray(counts[field]) ? counts[field] : [];
-    const hit = list.find(x => String(x.value || "").toLowerCase() === name.toLowerCase());
+    const hit = list.find(
+      x => String(x.value || "").toLowerCase() === name.toLowerCase()
+    );
     return hit ? num(hit.count) : 0;
   };
 
@@ -365,8 +396,6 @@ async function zohoSnapshot() {
 
   console.log("Zoho snapshot:", JSON.stringify(statuses));
 
-  // Average first-response and resolution times, from Zoho's reporting (dashboards)
-  // API, scoped to the same department.
   const deptQ = deptId ? "&departmentId=" + deptId : "";
   const today = todayInTZ();
 
@@ -381,7 +410,8 @@ async function zohoSnapshot() {
   const metrics = {};
 
   for (const key of Object.keys(windows)) {
-    const span = "&duration=CUSTOM_IN_DATE&startDate=" +
+    const span =
+      "&duration=CUSTOM_IN_DATE&startDate=" +
       toDDMMYYYY(windows[key][0]) +
       "&endDate=" +
       toDDMMYYYY(windows[key][1]);
@@ -389,14 +419,16 @@ async function zohoSnapshot() {
     const first_response = await zohoAvgTime(
       dc,
       authHeaders,
-      "/api/v1/dashboards/responseTime?isFirstResponse=true&groupBy=date" + deptQ + span,
+      "/api/v1/dashboards/responseTime?isFirstResponse=true&groupBy=date" +
+        deptQ + span,
       key + " first response"
     );
 
     const resolution = await zohoAvgTime(
       dc,
       authHeaders,
-      "/api/v1/dashboards/ticketsResolutionTime?groupBy=date" + deptQ + span,
+      "/api/v1/dashboards/ticketsResolutionTime?groupBy=date" +
+        deptQ + span,
       key + " resolution"
     );
 
@@ -417,8 +449,7 @@ async function zohoSnapshot() {
 /* ---------- Euphoria ---------- */
 
 // Uses the confirmed GetRouteTagQueueCalls API action.
-// Call records are processed in memory only. No caller IDs, recordings,
-// agent names or raw call records are saved to data.json.
+// Call records are processed in memory only.
 
 const EUPHORIA_URL = "https://api.euphoria.co.za/Euphoria.Api.aspx";
 const EUPHORIA_QUEUE = env("EUPHORIA_QUEUE_NAME", "Support");
@@ -491,7 +522,8 @@ async function euphoriaRequest(action, parameters = "") {
   return xml;
 }
 
-// Extract the content of an XML tag, including CDATA.
+// Extract XML tag content correctly, including CDATA.
+// Important: decode CDATA BEFORE removing any remaining nested XML tags.
 function euphoriaTag(xml, tag) {
   const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -502,7 +534,13 @@ function euphoriaTag(xml, tag) {
     )
   );
 
-  return match ? xmlDecode(match[1].replace(/<[^>]+>/g, "")) : "";
+  if (!match) return "";
+
+  const content = match[1]
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/<[^>]+>/g, "");
+
+  return xmlDecode(content);
 }
 
 // Read the number of records reported by the API.
@@ -527,7 +565,8 @@ function euphoriaQueueLogs(xml) {
 function euphoriaEvents(queueLog) {
   return [...queueLog.matchAll(
     /<QueueEvent\b[^>]*>([\s\S]*?)<\/QueueEvent>/gi
-  )].map(match => euphoriaTag(match[1], "Event").toUpperCase())
+  )]
+    .map(match => euphoriaTag(match[1], "Event").toUpperCase())
     .filter(Boolean);
 }
 
@@ -537,6 +576,20 @@ async function euphoriaSnapshot(from, to) {
   let startAt = 0;
   let totalRows = null;
   let pagesFetched = 0;
+
+  // Temporary diagnostics: aggregate counts only, no caller or agent details.
+  const diagnostics = {
+    records: 0,
+    queueMatched: 0,
+    inbound: 0,
+    uniqueIdFound: 0,
+    enteredQueue: 0,
+    connected: 0,
+    abandoned: 0
+  };
+
+  const queueNames = {};
+  const directions = {};
 
   while (true) {
     const parameters =
@@ -562,15 +615,28 @@ async function euphoriaSnapshot(from, to) {
     }
 
     for (const record of records) {
+      diagnostics.records++;
+
       const queueName = euphoriaTag(record, "QueueName");
       const direction = euphoriaTag(record, "Direction").toLowerCase();
       const uniqueId = euphoriaTag(record, "uniqueid");
+
+      // Aggregate queue names and directions for diagnostics.
+      const queueKey = queueName || "(not found)";
+      const directionKey = direction || "(not found)";
+
+      queueNames[queueKey] = (queueNames[queueKey] || 0) + 1;
+      directions[directionKey] = (directions[directionKey] || 0) + 1;
 
       // The API request uses "Support"; returned records identify the
       // internal queue as "Support-Yumbi".
       const correctQueue =
         queueName === EUPHORIA_QUEUE ||
         queueName.startsWith(EUPHORIA_QUEUE + "-");
+
+      if (correctQueue) diagnostics.queueMatched++;
+      if (direction === "inbound") diagnostics.inbound++;
+      if (uniqueId) diagnostics.uniqueIdFound++;
 
       if (!correctQueue || direction !== "inbound" || !uniqueId) {
         continue;
@@ -613,6 +679,39 @@ async function euphoriaSnapshot(from, to) {
       throw new SourceError("Euphoria: pagination safety limit reached");
     }
   }
+
+  // Count calls by unique call ID and event type.
+  for (const events of calls.values()) {
+    if (events.has("ENTERQUEUE")) diagnostics.enteredQueue++;
+    if (events.has("CONNECT")) diagnostics.connected++;
+    if (events.has("ABANDON")) diagnostics.abandoned++;
+  }
+
+  // Safe diagnostic output: queue labels, directions and aggregate counts only.
+  console.log(
+    "Euphoria diagnostic counts:",
+    JSON.stringify(diagnostics)
+  );
+
+  console.log(
+    "Euphoria queue names:",
+    JSON.stringify(queueNames)
+  );
+
+  console.log(
+    "Euphoria directions:",
+    JSON.stringify(directions)
+  );
+
+  console.log(
+    "Euphoria event counts:",
+    JSON.stringify({
+      uniqueCalls: calls.size,
+      enteredQueue: diagnostics.enteredQueue,
+      connected: diagnostics.connected,
+      abandoned: diagnostics.abandoned
+    })
+  );
 
   let received = 0;
   let answered = 0;
@@ -697,11 +796,7 @@ const safe = e => (
     out.errors.euphoria.push(safe(e));
   }
 
-  out.errors.zoho.push(
-    "Zoho: average first response and resolution times are the next step (they come from Zoho's reports, not the ticket API)"
-  );
-
-  // Write dashboard data
+  // Write dashboard data.
   fs.writeFileSync("data.json", JSON.stringify(out));
 
   console.log(
