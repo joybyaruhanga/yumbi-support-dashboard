@@ -3,7 +3,7 @@ name: Update dashboard data
 
 on:
   schedule:
-    - cron: "*/15 4-17 * * *"
+    - cron: "*/5 6-16 * * *" # Every 5 minutes, between 08:00 and 18:59 South African time
   workflow_dispatch:
 
 permissions:
